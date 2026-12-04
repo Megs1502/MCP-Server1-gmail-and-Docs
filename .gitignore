@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+*.log
+.DS_Store
+
+# Google OAuth secrets — never commit
+secrets/
+credentials.json
+*-credentials.json
+*-token.json
+token.json
+google-workspace-mcp-token.json
