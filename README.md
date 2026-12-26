@@ -1,6 +1,6 @@
 # google-workspace-mcp
 
-Local [Model Context Protocol](https://modelcontextprotocol.io) server that connects Cursor, Google Antigravity, and Claude to your Google account with exactly two tools:
+[Model Context Protocol](https://modelcontextprotocol.io) server that connects Cursor, Google Antigravity, and Claude to your Google account with exactly two tools:
 
 | Tool | Action |
 | --- | --- |
@@ -9,7 +9,9 @@ Local [Model Context Protocol](https://modelcontextprotocol.io) server that conn
 
 Both tools are **write actions**. Your MCP host should show the arguments and ask for confirmation before calling them.
 
-See [`problemStatement.md`](./problemStatement.md) and [`architecture.md`](./architecture.md) for the full specification.
+Local hosts spawn the stdio server. Remote hosts can call the same tools over HTTPS at `/api/mcp` after a Vercel deploy.
+
+See [`problemStatement.md`](./problemStatement.md), [`architecture.md`](./architecture.md), and [`deployment-plan.md`](./deployment-plan.md) for the full specification.
 
 ---
 
@@ -106,6 +108,7 @@ Logs go to **stderr** only. **stdout** is reserved for MCP JSON-RPC.
 | `npm start` | Run `dist/index.js` over stdio |
 | `npm run dev` | Run TypeScript entry with `tsx` |
 | `npm test` | Mocked unit tests |
+| `npm run typecheck` | Typecheck `src/` and `api/` |
 
 ---
 
@@ -174,6 +177,25 @@ Add under `mcpServers` in `claude_desktop_config.json`:
 }
 ```
 
+### Remote Cursor config (Vercel)
+
+After deploying, point Cursor at the HTTPS endpoint and send the bearer token from the user environment. Do not commit the token.
+
+```json
+{
+  "mcpServers": {
+    "google-workspace": {
+      "url": "https://<project>.vercel.app/api/mcp",
+      "headers": {
+        "Authorization": "Bearer ${env:MCP_BEARER_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Keep the local stdio config for offline use. Do not point both at the same Google account unless you intend two independent servers.
+
 ### MCP Inspector (manual test)
 
 ```bash
@@ -214,7 +236,8 @@ Appends to the document **body / first tab** (MVP). Existing content is preserve
 ## Security notes
 
 - Confirm recipient/subject/body or document + text in the host before invoking tools.
-- Tokens and credentials stay on disk locally; never log them.
+- Tokens and credentials stay on disk locally, or in Vercel environment variables for the remote server; never log them.
+- The public `/api/mcp` URL requires `Authorization: Bearer <MCP_BEARER_TOKEN>` before any Gmail or Docs write.
 - Email headers are validated against CR/LF injection; MIME is built with Nodemailer.
 - Ambiguous Gmail/Docs write failures are **not** auto-retried (duplicate risk).
 
@@ -224,17 +247,57 @@ Appends to the document **body / first tab** (MVP). Existing content is preserve
 
 ```text
 src/
-  index.ts          MCP stdio server + tool registration
-  auth.ts           OAuth load / refresh / Google clients
+  index.ts          MCP stdio entry
+  server.ts         Shared McpServer factory + tool registration
+  auth.ts           OAuth load / refresh / Google clients (files or env)
+  mcp-http-auth.ts  Bearer check for the HTTP endpoint
   gmail.ts          send_email
   docs.ts           append_to_google_doc
   validation.ts     Zod schemas + Doc ID extraction
   errors.ts         Google API → structured failures
   types.ts          Shared result types
+api/
+  mcp.ts            Vercel Streamable HTTP entry (`/api/mcp`)
 scripts/
   authorize.ts      npm run auth
 tests/              Vitest + mocked Google clients
 ```
+
+---
+
+## Deploy on Vercel
+
+Phase 1 hosts the same two tools at `https://<project>.vercel.app/api/mcp`. Google login still happens locally; Vercel only refreshes the stored refresh token.
+
+### Environment variables
+
+Set these in Vercel → Project → Settings → Environment Variables. Use placeholders only in git.
+
+| Variable | Purpose |
+| --- | --- |
+| `GOOGLE_CLIENT_ID` | OAuth client id |
+| `GOOGLE_CLIENT_SECRET` | OAuth client secret |
+| `GOOGLE_REFRESH_TOKEN` | Refresh token from local `npm run auth` |
+| `MCP_BEARER_TOKEN` | Shared secret MCP hosts must send |
+
+Local file paths (`GOOGLE_OAUTH_CREDENTIALS_PATH`, `GOOGLE_OAUTH_TOKEN_PATH`) stay for stdio. Do not rely on them on Vercel.
+
+Copy the client id/secret from the Desktop credentials JSON and `refresh_token` from the token file created by `npm run auth`. Generate `MCP_BEARER_TOKEN` as a long random string (32+ bytes).
+
+### Deploy steps
+
+1. Use the Phase 1 code in this repo: shared server factory, `/api/mcp`, env Google auth, and bearer protection.
+2. `npm test`
+3. Link the project (`vercel link`) and set the four secrets above for Production (and Preview separately if used).
+4. Confirm auth is required **before** the first production deploy.
+5. `vercel deploy --prod`
+6. Verify `tools/list` over HTTP, a real test send/append, and `401` without a valid bearer token.
+
+Preview deployments should not use the production Google refresh token.
+
+If Deployment Protection is on, MCP clients must send `x-vercel-protection-bypass` or Protection must allow the MCP host.
+
+Full rollout notes: [`deployment-plan.md`](./deployment-plan.md).
 
 ---
 

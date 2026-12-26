@@ -20,6 +20,37 @@ type CredentialsFile = {
   web?: InstalledCredentials;
 };
 
+/** In-memory OAuth client for Vercel / env-based auth. Never written to disk. */
+let envAuthClient: Auth.OAuth2Client | null = null;
+
+export function isVercelRuntime(): boolean {
+  return process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
+}
+
+export function loadEnvClientCredentials(): InstalledCredentials | null {
+  const client_id = process.env.GOOGLE_CLIENT_ID?.trim();
+  const client_secret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+  if (!client_id || !client_secret) {
+    return null;
+  }
+  return { client_id, client_secret };
+}
+
+export function getEnvRefreshToken(): string | undefined {
+  const token = process.env.GOOGLE_REFRESH_TOKEN?.trim();
+  return token || undefined;
+}
+
+/** True when Vercel-style Google credentials are fully present in the environment. */
+export function usesEnvGoogleAuth(): boolean {
+  return Boolean(loadEnvClientCredentials() && getEnvRefreshToken());
+}
+
+/** Disk token writes are local-only. Serverless invocations keep tokens in memory. */
+export function shouldPersistGoogleTokens(): boolean {
+  return !usesEnvGoogleAuth() && !isVercelRuntime();
+}
+
 export function getCredentialsPath(): string {
   const path = process.env.GOOGLE_OAUTH_CREDENTIALS_PATH?.trim();
   if (!path) {
@@ -104,10 +135,51 @@ export function loadSavedToken(tokenPath = getTokenPath()): Auth.Credentials | n
   }
 }
 
-/**
- * Returns an authenticated OAuth2 client, refreshing the access token when possible.
- */
-export async function getAuthClient(): Promise<Auth.OAuth2Client> {
+function accessTokenNeedsRefresh(tokens: Auth.Credentials): boolean {
+  const expiry = tokens.expiry_date ?? 0;
+  const expired = expiry !== 0 && Date.now() >= expiry - 60_000;
+  return expired || (!tokens.access_token && Boolean(tokens.refresh_token));
+}
+
+async function getAuthClientFromEnv(): Promise<Auth.OAuth2Client> {
+  const credentials = loadEnvClientCredentials();
+  const refreshToken = getEnvRefreshToken();
+  if (!credentials || !refreshToken) {
+    throw new AppError(
+      'AUTH_MISSING',
+      'Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REFRESH_TOKEN in the environment. Do not rely on local token files on Vercel.',
+    );
+  }
+
+  if (envAuthClient) {
+    const current = envAuthClient.credentials;
+    if (!accessTokenNeedsRefresh(current)) {
+      return envAuthClient;
+    }
+  }
+
+  const client = createOAuth2Client(credentials);
+  client.setCredentials({ refresh_token: refreshToken });
+
+  try {
+    const { credentials: fresh } = await client.refreshAccessToken();
+    client.setCredentials({
+      ...fresh,
+      refresh_token: fresh.refresh_token ?? refreshToken,
+    });
+  } catch {
+    envAuthClient = null;
+    throw new AppError(
+      'REAUTH_REQUIRED',
+      'Google access token refresh failed. The refresh token may be revoked or scopes may be missing. Re-run `npm run auth` locally and update GOOGLE_REFRESH_TOKEN.',
+    );
+  }
+
+  envAuthClient = client;
+  return client;
+}
+
+async function getAuthClientFromFiles(): Promise<Auth.OAuth2Client> {
   const client = createOAuth2Client();
   const tokenPath = getTokenPath();
   const tokens = loadSavedToken(tokenPath);
@@ -122,22 +194,27 @@ export async function getAuthClient(): Promise<Auth.OAuth2Client> {
   client.setCredentials(tokens);
 
   client.on('tokens', (fresh) => {
+    if (!shouldPersistGoogleTokens()) {
+      return;
+    }
     try {
       const merged = { ...loadSavedToken(tokenPath), ...fresh };
       saveToken(merged, tokenPath);
     } catch (err) {
-      console.error('Failed to persist refreshed Google tokens:', err);
+      console.error(
+        'Failed to persist refreshed Google tokens:',
+        err instanceof Error ? err.message : 'unknown error',
+      );
     }
   });
 
-  // Force a refresh when only a refresh_token is present or access token looks expired.
-  const expiry = tokens.expiry_date ?? 0;
-  const expired = expiry !== 0 && Date.now() >= expiry - 60_000;
-  if (expired || (!tokens.access_token && tokens.refresh_token)) {
+  if (accessTokenNeedsRefresh(tokens)) {
     try {
       const { credentials } = await client.refreshAccessToken();
       client.setCredentials(credentials);
-      saveToken({ ...tokens, ...credentials }, tokenPath);
+      if (shouldPersistGoogleTokens()) {
+        saveToken({ ...tokens, ...credentials }, tokenPath);
+      }
     } catch {
       throw new AppError(
         'REAUTH_REQUIRED',
@@ -149,10 +226,34 @@ export async function getAuthClient(): Promise<Auth.OAuth2Client> {
   return client;
 }
 
+/**
+ * Returns an authenticated OAuth2 client, refreshing the access token when possible.
+ * Prefers env credentials when fully set; otherwise uses local credential/token files.
+ */
+export async function getAuthClient(): Promise<Auth.OAuth2Client> {
+  if (usesEnvGoogleAuth()) {
+    return getAuthClientFromEnv();
+  }
+
+  if (isVercelRuntime()) {
+    throw new AppError(
+      'AUTH_MISSING',
+      'Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REFRESH_TOKEN in Vercel environment variables.',
+    );
+  }
+
+  return getAuthClientFromFiles();
+}
+
 export function getGmailClient(auth: Auth.OAuth2Client) {
   return google.gmail({ version: 'v1', auth });
 }
 
 export function getDocsClient(auth: Auth.OAuth2Client) {
   return google.docs({ version: 'v1', auth });
+}
+
+/** Test helper: clear the in-memory env OAuth client. */
+export function resetEnvAuthClientForTests(): void {
+  envAuthClient = null;
 }
