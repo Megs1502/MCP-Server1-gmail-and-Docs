@@ -293,6 +293,8 @@ Copy the client id/secret from the Desktop credentials JSON and `refresh_token` 
 5. `vercel deploy --prod`
 6. Verify `tools/list` over HTTP, a real test send/append, and `401` without a valid bearer token.
 
+This project is a Vercel Function, not a static site. `vercel.json` typechecks the code and uses `public/` as the output directory so Vercel does not look for a missing frontend build.
+
 Preview deployments should not use the production Google refresh token.
 
 If Deployment Protection is on, MCP clients must send `x-vercel-protection-bypass` or Protection must allow the MCP host.
